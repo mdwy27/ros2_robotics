@@ -26,11 +26,19 @@ const float WHEEL_RADIUS = 0.033;      // m, measured ~66 mm wheel diameter
 const float TICKS_PER_REV = 1783.0;    // measured: turned each wheel 10 full turns by hand, ~17830 ticks (4x quadrature decoding)
 const float M_PER_TICK = 2.0 * PI * WHEEL_RADIUS / TICKS_PER_REV;   // distance traveled per encoder tick (~0.116 mm)
 
-const float MAX_SPEED = 0.5;      // m/s treated as full PWM (rough, tune later)
+const float MAX_SPEED = 0.8;      // m/s treated as full PWM (helps map PWM to speed)
 const unsigned long TIMEOUT_MS = 500; // stop if no command for this long (0.5 s)
 const int MIN_PWM = 120;   // figured this out from troubleshooting: kept raising MIN_PWM until bot was able to turn R/L just slightly
 //the threshold MIN_PWM appeared to be ~100, anything below this and the bot couldn't turn, motors board "whined" as it stalled
 const unsigned long ODOM_PERIOD_MS = 50;   // publish odometry every 50 ms (20 Hz)
+
+//constants for PI control; K is notation for gain, like a factor that sets strenght of PI response
+const float KP = 100.0;    // proportional gain; how much PWM to add per (m/s) of speed error
+const float KI = 0.0;      // integral gain; how quickly accumulated error --> extra PWM (to be tuned later)
+const float I_MAX = 80.0;  // cap on how much the integral component can adjust PWM 
+
+float iL = 0.0, iR = 0.0;  // each wheel's integral, in PWM units
+int pwmL = 0, pwmR = 0;    // last PWM sent, for logging
 
 //declaring nodes and subscriptions to shared topics
 rcl_subscription_t sub;
@@ -47,7 +55,7 @@ unsigned long lastOdom = 0;
 //adding another publisher to gigi_base to publish actual wheel velocities
 rcl_publisher_t wheel_speed_pub;
 std_msgs__msg__Float32MultiArray wheel_speed_msg;
-float wheel_speed_data[4];                      // [L_cmd, R_cmd, L_meas, R_meas]
+float wheel_speed_data[6];                      // [L_cmd, R_cmd, L_meas, R_meas]
 
 float vL_cmd = 0.0, vR_cmd = 0.0;      // what each wheel was told (m/s)
 float vL_meas = 0.0, vR_meas = 0.0;    // what each wheel actually did (m/s)
@@ -83,22 +91,35 @@ void IRAM_ATTR leftISR() {
 float x = 0.0, y = 0.0, theta = 0.0;
 long prevLeft = 0, prevRight = 0;
 
-//declaring and defining the function that will set speed of both motors; turns the commanded speed (m/s) into a PWM value
-//originally, motors weren't getting large enough signal to actually turn wheels, there was a loud beeping noise
-//so, now a MIN_PWM is being implemented to ensure the wheels get a strong enough signal
-void setMotor(int in1, int in2, float v) {
-  int pwm = 0;
-  if (fabs(v) > 0.001) {
-    // maps (0, MAX_SPEED] onto [MIN_PWM, 255] instead of [0, 255] to ensure signal is sufficient to turn wheels
-    pwm = MIN_PWM + (int)(fabs(v) / MAX_SPEED * (255 - MIN_PWM));
-  }
-  pwm = constrain(pwm, 0, 255);
-  if (v >= 0) { analogWrite(in1, pwm); analogWrite(in2, 0); }
-  else        { analogWrite(in1, 0);   analogWrite(in2, pwm); }
+//this function is used to "guess" the PWM signal needed to get the wheels to turn the desired (commanded) speed
+int feedforward(float v) { //the input of this function is v, the commanded speed (m/s)
+  if (fabs(v) < 0.001) return 0; //if commanded speed is basically zero, assign PWM 0
+  int pwm = MIN_PWM + (int)(fabs(v) / MAX_SPEED * (255 - MIN_PWM)); //maps v as a fraction of max speed, then scales it across valid PWM value range
+  //MIN_PWM implemented after testing to make sure motors get enough signal to turn
+  return (v > 0) ? pwm : -pwm; //output is a PWM between -255 and +255
+}
+
+//this function sets the speed of both motors, implementing that "guess" PWM from feedforward function
+void setMotorPWM(int in1, int in2, int pwm) {
+  pwm = constrain(pwm, -255, 255);
+  if (pwm >= 0) { analogWrite(in1, pwm);  analogWrite(in2, 0); }
+  else          { analogWrite(in1, 0);    analogWrite(in2, -pwm); }
 }
 
 //declaring and defining the function that will stop motors (useful if cmd_vel stops coming through, prevents robot from continuing on forever)
-void stopMotors() { setMotor(L_IN1, L_IN2, 0); setMotor(R_IN1, R_IN2, 0); }
+void stopMotors() { setMotorPWM(L_IN1, L_IN2, 0); setMotorPWM(R_IN1, R_IN2, 0); }
+
+//the PI function
+int piControl(float vCmd, float vMeas, float &integ, float dt) {
+  if (fabs(vCmd) < 0.001) {   // if practically no command for speed, stop and forget past error
+    integ = 0.0;
+    return 0;
+  }
+  float err = vCmd - vMeas; //remembering error in velocity as wheels spin
+  integ += KI * err * dt; //accumulate + compute the error
+  integ = constrain(integ, -I_MAX, I_MAX); //caps error, correction can never exceed +/- I_MAX
+  return feedforward(vCmd) + (int)(KP * err + integ); //adjusts PWM to assign to motors, adjusted based on error
+}
 
 //this function will be used to turn commands sent over cmd_vel into velocity form (m/s)
 void cmdVelCb(const void *m) {
@@ -106,8 +127,6 @@ void cmdVelCb(const void *m) {
   float v = t->linear.x, w = t->angular.z; //v linear velocity w (omega) angular velocity; t is a pointer to these velocities
   vL_cmd = v - w * WHEEL_SEP / 2;
   vR_cmd = v + w * WHEEL_SEP / 2;
-  setMotor(L_IN1, L_IN2, vL_cmd);
-  setMotor(R_IN1, R_IN2, vR_cmd);
   lastCmd = millis();
 }
 
@@ -129,6 +148,10 @@ void updateOdometry() {
   float dL = (l - prevLeft)  * M_PER_TICK; //how far the left wheel moved since last odometry reading
   vL_meas = dL / dt; //calculating actual velocity of left wheel based on change in distance over dt
   vR_meas = dR / dt; //calculating actual velocity of right wheel based on change in distance over dt
+  pwmL = piControl(vL_cmd, vL_meas, iL, dt);
+  pwmR = piControl(vR_cmd, vR_meas, iR, dt);
+  setMotorPWM(L_IN1, L_IN2, pwmL);
+  setMotorPWM(R_IN1, R_IN2, pwmR);
   prevRight = r;
   prevLeft = l;
 
@@ -167,6 +190,8 @@ void updateOdometry() {
   wheel_speed_data[1] = vR_cmd;
   wheel_speed_data[2] = vL_meas;
   wheel_speed_data[3] = vR_meas;
+  wheel_speed_data[4] = pwmL;
+  wheel_speed_data[5] = pwmR;
   rcl_publish(&wheel_speed_pub, &wheel_speed_msg, NULL);
 }
 
@@ -219,8 +244,8 @@ void setup() {
       ROSIDL_GET_MSG_TYPE_SUPPORT(std_msgs, msg, Float32MultiArray), "wheel_speeds");
   std_msgs__msg__Float32MultiArray__init(&wheel_speed_msg);
   wheel_speed_msg.data.data = wheel_speed_data;
-  wheel_speed_msg.data.size = 4;
-  wheel_speed_msg.data.capacity = 4;
+  wheel_speed_msg.data.size = 6;
+  wheel_speed_msg.data.capacity = 6;
 
   //set the odometry message's fixed fields once: which frames it relates (matches the simulation)
   nav_msgs__msg__Odometry__init(&odom_msg);
