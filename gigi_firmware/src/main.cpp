@@ -34,7 +34,7 @@ const unsigned long ODOM_PERIOD_MS = 50;   // publish odometry every 50 ms (20 H
 
 //constants for PI control; K is notation for gain, like a factor that sets strenght of PI response
 const float KP = 100.0;    // proportional gain; how much PWM to add per (m/s) of speed error
-const float KI = 0.0;      // integral gain; how quickly accumulated error --> extra PWM (to be tuned later)
+const float KI = 300.0;      // integral gain; how quickly accumulated error --> extra PWM (to be tuned later)
 const float I_MAX = 80.0;  // cap on how much the integral component can adjust PWM 
 
 float iL = 0.0, iR = 0.0;  // each wheel's integral, in PWM units
